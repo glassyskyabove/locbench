@@ -46,6 +46,7 @@ if __name__ == "__main__":
     import pandas as pd
 
     from aelib import GeigerLocator, RefractionLocator
+    from locbench.bayes import FACE_NAMES, bayes_optimize_sensors, face_specs
     from locbench.evaluate import Scenario, run_trials, summarize
     from locbench.plots import (DIST_ROWS, METRIC_LABELS, PARAM_LABELS,
                                 SUMMARY_LABELS, TIME_ROWS, display_table,
@@ -233,11 +234,21 @@ if __name__ == "__main__":
         place_opts = ["几何特征", "随机", "自定义"]
         if is_3d and (is_refr or is_rp_now) and not is_cyl:
             place_opts.append("压头")
+        if is_3d and not is_cyl:
+            place_opts.append("贝叶斯优化")
+        if ("贝叶斯优化" not in place_opts
+                and st.session_state.get("place_kind") == "贝叶斯优化"):
+            st.session_state["place_kind"] = "几何特征"
         place_label = st.radio("传感器布置", place_opts, key="place_kind")
         kind = f"{'3d' if is_3d else '2d'}-" + {"几何特征": "feature",
                                                 "随机": "random",
                                                 "自定义": "custom",
-                                                "压头": "head"}[place_label]
+                                                "压头": "head",
+                                                "贝叶斯优化": "bayes"}[place_label]
+        bo_faces = None
+        bo_n = None
+        bo_diam_m = None
+        bo_iters = None
         # 传感器布置子块容器：恒存在，内部随布置方式增删不影响下方路径
         with st.container():
             n_wanted = st.slider("传感器数", 4, 32, 8) if place_label == "随机" else 0
@@ -336,6 +347,71 @@ if __name__ == "__main__":
                 st.caption(f"压头布置 = 六个面（±x/±y/±z）各 {int(n_per_face)} 个"
                            f"传感器，共 {6 * int(n_per_face)} 个，全部在试样盒外"
                            f"（{off_note}）")
+            elif place_label == "贝叶斯优化":
+                fcols = st.columns(3)
+                bo_faces = [name for i, name in enumerate(FACE_NAMES)
+                            if fcols[i % 3].checkbox(
+                                name, value=True, key=f"bo_face_{i}")]
+                st.caption(
+                    "可布置区域 = 勾选的试样外表面；正面/背面 = y=0/y=Ly，"
+                    "左侧/右侧 = x=0/x=Lx，底面/顶面 = z=0/z=Lz；圆心离棱边 "
+                    "≥ 1.5×直径，传感器中心距 ≥ 直径")
+                if "bo_n_txt" not in st.session_state:
+                    st.session_state["bo_n_txt"] = "8"
+                bo_n_txt = st.text_input("传感器数量", key="bo_n_txt")
+                _auto_default("bo_diam_txt", f"{0.01 / u_sz:g}")
+                bo_diam_txt = st.text_input(
+                    f"传感器直径 ({sz_unit})", key="bo_diam_txt",
+                    on_change=lambda: _unset_auto("bo_diam_txt"))
+                if "bo_iter_txt" not in st.session_state:
+                    st.session_state["bo_iter_txt"] = "10"
+                bo_iter_txt = st.text_input("迭代次数", key="bo_iter_txt")
+
+                def _bo_int(text, label, minimum):
+                    try:
+                        val = int(str(text).strip())
+                    except ValueError:
+                        st.error(f"{label}必须为正整数，当前：{text!r}")
+                        st.stop()
+                    if val < minimum:
+                        st.error(f"{label}至少为 {minimum}，当前 {val}")
+                        st.stop()
+                    return val
+
+                bo_n = _bo_int(bo_n_txt, "传感器数量", 5 if is_rp_now else 4)
+                bo_iters = _bo_int(bo_iter_txt, "迭代次数", 1)
+                try:
+                    d_val = float(str(bo_diam_txt).strip().replace("，", ","))
+                except ValueError:
+                    st.error(f"传感器直径必须为数字，当前：{bo_diam_txt!r}")
+                    st.stop()
+                if not np.isfinite(d_val) or d_val <= 0:
+                    st.error(f"传感器直径必须为正数，当前：{bo_diam_txt!r}")
+                    st.stop()
+                bo_diam_m = d_val * u_sz
+                if not bo_faces:
+                    st.error("贝叶斯优化至少需要勾选一个可布置面")
+                    st.stop()
+                try:
+                    face_specs((lx, ly, lz), bo_faces, bo_diam_m)
+                except ValueError as exc:
+                    st.error(f"贝叶斯优化参数有误：{exc}")
+                    st.stop()
+                # 上一次优化结果若与当前界面参数一致，直接填回最优坐标
+                bo_res_ui = st.session_state.get("bo_result")
+                bo_ui_sig = (tuple(bo_faces), int(bo_n), float(bo_diam_m),
+                             int(bo_iters), float(lx), float(ly), float(lz))
+                if (bo_res_ui is not None
+                        and bo_res_ui.get("ui_sig") == bo_ui_sig):
+                    if bo_res_ui.get("aborted"):
+                        st.error(f"贝叶斯优化中止：{bo_res_ui['aborted']}")
+                    if bo_res_ui.get("best_sensors"):
+                        st.session_state["layout_text"] = _fmt_layout(
+                            bo_res_ui["best_sensors"].values())
+                        st.caption(
+                            f"最优 RMSE = "
+                            f"{bo_res_ui['best_value'] * factor:.4g} "
+                            f"{disp_unit}（评价 {bo_res_ui['n_evals']} 次）")
             elif "layout_text" not in st.session_state:
                 ex = ([(0, 0, 0), (100, 0, 0), (0, 100, 0), (100, 100, 0), (50, 50, 100)]
                       if is_3d else [(0, 0), (100, 0), (0, 100), (100, 100)])
@@ -347,8 +423,8 @@ if __name__ == "__main__":
             disabled=place_label != "自定义",
             help=f"每行一个传感器：{'x,y,z' if is_3d else 'x,y'}；单位与显示单位"
                  f"一致（当前 {disp_unit}）；支持 # 注释行。几何特征/随机/压头/"
-                 f"组合体模式显示生成的坐标（不可编辑），切到\"自定义\"可在此基础上"
-                 f"修改")
+                 f"贝叶斯优化/组合体模式显示生成的坐标（不可编辑），切到\"自定义\""
+                 f"可在此基础上修改")
         try:
             custom = parse_layout(custom_txt, n_components=3 if is_3d else 2,
                                   to_m=1.0 / factor)
@@ -615,6 +691,64 @@ if __name__ == "__main__":
         return run_trials(cls(sc.sensors, **kw), sc)
 
 
+    @st.cache_data(show_spinner="贝叶斯优化运行中…")
+    def run_bo_cached(base_scenario_key, method, params, dims, faces,
+                      n_sensors, diameter, n_iter, seed_bo):
+        sc = make_scenario(base_scenario_key)
+        kw = locator_kwargs(base_scenario_key, params,
+                            refr=method.startswith("折射"))
+        cls = RefractionLocator if method.startswith("折射") else GeigerLocator
+
+        def objective(sensors):
+            df = run_trials(cls(sensors, **kw), replace(sc, sensors=sensors))
+            bad = df["err"].isna()
+            if bad.any():
+                first = df[bad].iloc[0]
+                reasons = [str(x) for x in
+                           df.loc[bad, "failure"].dropna().unique()[:3]]
+                raise RuntimeError(
+                    f"第 {int(first['source']) + 1} 个震源、第 "
+                    f"{int(first['repeat']) + 1} 次重复没有定位结果"
+                    + ("：" + "；".join(reasons) if reasons else ""))
+
+            return float(np.sqrt(np.mean(df["err"].to_numpy() ** 2)))
+
+        return bayes_optimize_sensors(
+            dims=dims, faces=faces, n_sensors=int(n_sensors),
+            diameter=float(diameter), n_iter=int(n_iter),
+            objective=objective, seed=int(seed_bo))
+
+
+    if place_label == "贝叶斯优化":
+        base_key = list(SCENARIO_KEY)
+        base_key[2] = 0            # sensor count placeholder (layout-independent)
+        base_key[6] = ()           # sensor coordinates placeholder
+        base_key = tuple(base_key)
+        params_key = tuple(sorted((k, repr(v)) for k, v in PARAMS.items()))
+        bo_full_key = (base_key, method_label, params_key, tuple(bo_faces),
+                       int(bo_n), float(bo_diam_m), int(bo_iters), int(seed))
+        if st.session_state.get("bo_full_key") != bo_full_key:
+            try:
+                bo_result = run_bo_cached(
+                    base_key, method_label, PARAMS,
+                    (float(lx), float(ly), float(lz)), tuple(bo_faces),
+                    int(bo_n), float(bo_diam_m), int(bo_iters), int(seed))
+            except Exception as exc:
+                st.error(f"贝叶斯优化无法进行：{exc}")
+                st.stop()
+            bo_result["ui_sig"] = (tuple(bo_faces), int(bo_n),
+                                   float(bo_diam_m), int(bo_iters),
+                                   float(lx), float(ly), float(lz))
+            st.session_state["bo_result"] = bo_result
+            st.session_state["bo_full_key"] = bo_full_key
+            st.rerun()
+        bo_now = st.session_state.get("bo_result")
+        if bo_now is not None and not bo_now.get("best_sensors"):
+            if not bo_now.get("aborted"):
+                st.error("贝叶斯优化没有产生可行结果")
+            st.stop()
+
+
     # ------------------------------------------------------- tab 1: results
     # 折射定位器的几何闸门：组合体（平面分界）无传感器位置限制，仅二维
     # 不可用；均质正演组合走盒面模式，两轴出界的传感器给中文引导
@@ -683,6 +817,20 @@ if __name__ == "__main__":
         with st.expander("逐试验表格"):
             st.dataframe(display_table(df, disp_unit, factor,
                                        time_unit, tfactor))
+        if place_label == "贝叶斯优化":
+            bo_show = st.session_state.get("bo_result")
+            if bo_show and bo_show.get("history"):
+                with st.expander("贝叶斯优化记录"):
+                    h = pd.DataFrame(bo_show["history"])
+                    for col in ("rmse", "best"):
+                        if col in h:
+                            h[col] = h[col] * factor
+                    h = h.rename(columns={
+                        "eval": "评价序号", "phase": "阶段",
+                        "rmse": f"定位误差 RMSE ({disp_unit})",
+                        "best": f"当前最优 RMSE ({disp_unit})",
+                        "error": "说明"})
+                    st.dataframe(h)
 
     # ---------------------------------------------------------- tab 2: sweep
     with tab_sweep:

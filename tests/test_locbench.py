@@ -983,3 +983,150 @@ def test_plot_layout_draws_head_blocks():
     assert faces.shape == (36, 4, 3)                  # 6 块压头 × 6 面
     flat = faces.reshape(-1, 3)
     assert (flat >= -0.0201).all() and (flat <= 0.1201).all()
+
+
+def test_bayes_face_constraints_and_feasible_layout():
+    """贝叶斯布置：可布置区域为试样六个外表面；圆心离试样棱边 ≥ 1.5×直径，
+    任意两传感器中心距 ≥ 直径；可行布置满足全部约束，越界/过近点被拒绝。"""
+    from locbench.bayes import (FACE_NAMES, _sample_feasible, face_specs,
+                                layout_feasible, map_points)
+    dims = (0.1, 0.1, 0.2)
+    d = 0.01
+    specs = face_specs(dims, FACE_NAMES, d)
+    assert [s.name for s in specs] == list(FACE_NAMES)
+    rng = np.random.default_rng(3)
+    for balanced in (False, True):
+        fi, uv = _sample_feasible(rng, specs, 8, d, balanced=balanced)
+        P = map_points(fi, uv, specs)
+        assert layout_feasible(P, dims, FACE_NAMES, d)
+        for j, sp in enumerate(specs):
+            m = fi == j
+            if m.any():
+                assert np.allclose(P[m, sp.axis], sp.coord)
+                assert (P[m, sp.u_axis] >= sp.lo_u - 1e-12).all()
+                assert (P[m, sp.u_axis] <= sp.hi_u + 1e-12).all()
+                assert (P[m, sp.v_axis] >= sp.lo_v - 1e-12).all()
+                assert (P[m, sp.v_axis] <= sp.hi_v + 1e-12).all()
+        D = np.linalg.norm(P[:, None] - P[None, :], axis=2)
+        np.fill_diagonal(D, np.inf)
+        assert D.min() >= d
+    # 点落在面上但离棱边不足 1.5d（y=5mm < 15mm）
+    assert not layout_feasible(np.array([[0.0, 0.005, 0.1]]), dims,
+                               FACE_NAMES, d)
+    # 两点中心距 5mm < 直径 10mm
+    near = np.array([[0.0, 0.05, 0.05], [0.0, 0.055, 0.05]])
+    assert not layout_feasible(near, dims, FACE_NAMES, d)
+    # 面太小放不下内缩矩形 -> 中文报错
+    try:
+        face_specs((0.02, 0.2, 0.2), FACE_NAMES, d)
+        raise AssertionError("inset larger than face must raise")
+    except ValueError as exc:
+        assert "边长" in str(exc)
+    # 只选左侧/右侧：点必须落在选中的面上
+    specs2 = face_specs(dims, ("左侧", "右侧"), d)
+    fi, uv = _sample_feasible(rng, specs2, 4, d)
+    P = map_points(fi, uv, specs2)
+    assert np.allclose(P[:, 0], np.where(fi == 0, 0.0, 0.1))
+    assert layout_feasible(P, dims, ("左侧", "右侧"), d)
+    assert not layout_feasible(P, dims, ("顶面",), d)
+
+
+def test_bayes_optimize_sensors_objective_and_abort():
+    """贝叶斯优化：返回可行最优设计；目标函数抛错（无定位结果）时立即
+    结束并保留当前最优设计；首次评价就失败则没有最优设计。"""
+    from locbench.bayes import (FACE_NAMES, bayes_optimize_sensors,
+                                layout_feasible)
+    dims = (0.1, 0.1, 0.15)
+    d = 0.008
+
+    def spread_objective(sensors):
+        P = np.asarray(list(sensors.values()), dtype=float)
+        D = np.linalg.norm(P[:, None] - P[None, :], axis=2)
+        np.fill_diagonal(D, np.inf)
+        return float(np.mean(1.0 / np.maximum(D, 1e-4)))
+
+    res = bayes_optimize_sensors(dims, FACE_NAMES, 6, d, 4,
+                                 spread_objective, seed=1)
+    assert res["aborted"] is None
+    assert res["best_sensors"] is not None
+    assert res["n_evals"] == res["n_init"] + 4
+    assert len(res["history"]) == res["n_evals"]
+    vals = [h["rmse"] for h in res["history"]]
+    assert res["best_value"] == min(vals)
+    assert res["best_value"] <= vals[0]
+    P = np.asarray(list(res["best_sensors"].values()), dtype=float)
+    assert layout_feasible(P, dims, FACE_NAMES, d)
+    assert [h["phase"] for h in res["history"][-4:]] == ["贝叶斯"] * 4
+
+    state = {"n": 0}
+
+    def failing(sensors):
+        state["n"] += 1
+        if state["n"] == 3:
+            raise RuntimeError("没有定位结果")
+        return float(state["n"])
+
+    res2 = bayes_optimize_sensors(dims, FACE_NAMES, 5, d, 10, failing,
+                                  seed=0)
+    assert res2["aborted"] == "没有定位结果"
+    assert res2["n_evals"] == 2 and res2["n_attempts"] == 3
+    assert res2["best_value"] == 1.0 and res2["best_sensors"] is not None
+    assert res2["history"][-1]["error"] == "没有定位结果"
+    assert np.isnan(res2["history"][-1]["rmse"])
+
+    def always_fail(sensors):
+        raise RuntimeError("no result")
+
+    res3 = bayes_optimize_sensors(dims, FACE_NAMES, 5, d, 3, always_fail,
+                                  seed=0)
+    assert res3["aborted"] == "no result"
+    assert res3["best_sensors"] is None and res3["best_value"] is None
+
+
+def test_dashboard_bayes_optimization_flow():
+    """AppTest：传感器布置选\"贝叶斯优化\" -> 六个面的复选框 + 数量/直径/
+    迭代文本参数；优化结果回填为满足棱边距与中心距约束的坐标，结果区与
+    \"贝叶斯优化记录\" 正常显示。"""
+    import pytest
+    pytest.importorskip("streamlit")
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    from locbench.bayes import FACE_NAMES, layout_feasible
+
+    app = Path(__file__).resolve().parents[1] / "locbench" / "app.py"
+    at = AppTest.from_file(str(app), default_timeout=300)
+    at.run()
+    next(r for r in at.sidebar.radio
+         if "震源布置" in r.label).set_value("随机震源")
+    at.run()
+    next(s for s in at.sidebar.slider if s.label == "震源数").set_value(2)
+    at.run()
+    place = next(r for r in at.sidebar.radio if "传感器布置" in r.label)
+    assert "贝叶斯优化" in place.options
+    place.set_value("贝叶斯优化")
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+    face_cbs = [c for c in at.sidebar.checkbox if c.label in FACE_NAMES]
+    assert {c.label for c in face_cbs} == set(FACE_NAMES)
+    assert all(c.value for c in face_cbs)
+    tlabels = [t.label for t in at.sidebar.text_input]
+    assert "传感器数量" in tlabels
+    assert any(x.startswith("传感器直径") for x in tlabels)
+    assert "迭代次数" in tlabels
+    next(t for t in at.sidebar.text_input
+         if t.label == "传感器数量").set_value("5")
+    next(t for t in at.sidebar.text_input
+         if t.label.startswith("传感器直径")).set_value("10")
+    next(t for t in at.sidebar.text_input
+         if t.label == "迭代次数").set_value("2")
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert not at.error, [e.value for e in at.error]
+    txt = next(t for t in at.sidebar.text_area if "传感器坐标" in t.label)
+    pts = parse_layout(txt.value, n_components=3, to_m=1e-3)
+    assert len(pts) == 5
+    P = np.asarray(list(pts.values()), dtype=float)
+    assert layout_feasible(P, (0.1, 0.1, 0.2), FACE_NAMES, 0.01)
+    assert any("最优 RMSE" in c.value for c in at.sidebar.caption)
+    assert any(e.label == "贝叶斯优化记录" for e in at.expander)
