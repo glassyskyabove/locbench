@@ -431,7 +431,13 @@ def make_arrivals(sensors: dict, source, velocity: float, t0: float = 0.0,
     chs = list(sensors)
     S = np.stack([np.asarray(sensors[c], dtype=float) for c in chs])
     if model == "refraction":
-        from aelib.locate.refraction import travel_times_refraction
+        # aelib >= 0.12 把包从 aelib.locate 改名为 aelib.locator；旧版回退
+        try:
+            from aelib.locator.refraction import (
+                classify_heads, travel_times_refraction)
+        except ModuleNotFoundError:
+            from aelib.locate.refraction import (
+                classify_heads, travel_times_refraction)
         if interface is not None:
             # 单一平面分界：介质由位置决定，box/dirs 不参与
             lo = hi = dirs = None
@@ -440,7 +446,6 @@ def make_arrivals(sensors: dict, source, velocity: float, t0: float = 0.0,
                 raise ValueError("折射模型需要 box=((x0,y0,z0),(x1,y1,z1))"
                                  "（介质 1 边界，米）或 interface=(点, 法向)"
                                  "（单一分界面）")
-            from aelib.locate.refraction import classify_heads
             lo, hi = (np.asarray(b, dtype=float) for b in box)
             dirs = classify_heads(S, lo, hi)
         t = t0 + travel_times_refraction(
