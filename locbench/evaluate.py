@@ -110,6 +110,7 @@ def summarize(df: pd.DataFrame) -> pd.Series:
         "converged_rate": float(df["converged"].mean()),
         "err_median": df["err"].median(),
         "err_mean": df["err"].mean(),
+        "err_rmse": float(np.sqrt(df["err"].pow(2).mean())),
         "err_p95": df["err"].quantile(0.95),
         "t0_err_median": df["t0_err"].median(),
         "rms_median": df["rms"].median(),

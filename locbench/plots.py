@@ -21,7 +21,7 @@ __all__ = ["plot_layout", "plot_metric_vs_param", "plot_heatmap",
 
 #: 距离列/行（米 -> 显示单位缩放，单位注记同步替换）
 DIST_COLS = ("err", "dx", "dy", "dz", "stderr_pos")
-DIST_ROWS = ("err_median", "err_mean", "err_p95")
+DIST_ROWS = ("err_median", "err_mean", "err_rmse", "err_p95")
 #: 时间列/行（秒 -> 显示单位缩放，'(s)' 注记同步替换）
 TIME_COLS = ("t0_err", "rms", "sigma")
 TIME_ROWS = ("t0_err_median", "rms_median")
@@ -82,6 +82,7 @@ SUMMARY_LABELS = {
     "converged_rate": "收敛率",
     "err_median": "定位误差中位 (m)",
     "err_mean": "定位误差均值 (m)",
+    "err_rmse": "定位误差均方根 (m)",
     "err_p95": "定位误差 p95 (m)",
     "t0_err_median": "t0 误差中位 (s)",
     "rms_median": "残差 RMS 中位 (s)",

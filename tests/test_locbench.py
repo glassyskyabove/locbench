@@ -127,6 +127,8 @@ def test_clean_scenario_recovers_sources():
     assert df["converged"].all()
     s = summarize(df)
     assert s["failures"] == 0 and s["trials"] == 5
+    assert np.isclose(s["err_rmse"],
+                      np.sqrt(np.mean(df["err"].to_numpy() ** 2)))
     # default tol=1e-6 on the same exact-arrival data: sub-mm early stop
     df_def = run_trials(GeigerLocator(sensors, velocity=5300.0), sc)
     assert (df_def["err"] < 1e-3).all()
@@ -986,19 +988,20 @@ def test_plot_layout_draws_head_blocks():
 
 
 def test_bayes_face_constraints_and_feasible_layout():
-    """贝叶斯布置：可布置区域为试样六个外表面；圆心离试样棱边 ≥ 1.5×直径，
-    任意两传感器中心距 ≥ 直径；可行布置满足全部约束，越界/过近点被拒绝。"""
+    """贝叶斯布置：可布置区域为试样六个外表面；圆心离试样棱边 ≥ 边界距离，
+    任意两传感器中心距 ≥ 传感器间距；可行布置满足全部约束，越界/过近点被拒绝。"""
     from locbench.bayes import (FACE_NAMES, _sample_feasible, face_specs,
                                 layout_feasible, map_points)
     dims = (0.1, 0.1, 0.2)
     d = 0.01
-    specs = face_specs(dims, FACE_NAMES, d)
+    margin = 1.5 * d
+    specs = face_specs(dims, FACE_NAMES, margin)
     assert [s.name for s in specs] == list(FACE_NAMES)
     rng = np.random.default_rng(3)
     for balanced in (False, True):
         fi, uv = _sample_feasible(rng, specs, 8, d, balanced=balanced)
         P = map_points(fi, uv, specs)
-        assert layout_feasible(P, dims, FACE_NAMES, d)
+        assert layout_feasible(P, dims, FACE_NAMES, margin, d)
         for j, sp in enumerate(specs):
             m = fi == j
             if m.any():
@@ -1012,23 +1015,23 @@ def test_bayes_face_constraints_and_feasible_layout():
         assert D.min() >= d
     # 点落在面上但离棱边不足 1.5d（y=5mm < 15mm）
     assert not layout_feasible(np.array([[0.0, 0.005, 0.1]]), dims,
-                               FACE_NAMES, d)
-    # 两点中心距 5mm < 直径 10mm
+                               FACE_NAMES, margin, d)
+    # 两点中心距 5mm < 传感器间距 10mm
     near = np.array([[0.0, 0.05, 0.05], [0.0, 0.055, 0.05]])
-    assert not layout_feasible(near, dims, FACE_NAMES, d)
+    assert not layout_feasible(near, dims, FACE_NAMES, margin, d)
     # 面太小放不下内缩矩形 -> 中文报错
     try:
-        face_specs((0.02, 0.2, 0.2), FACE_NAMES, d)
+        face_specs((0.02, 0.2, 0.2), FACE_NAMES, margin)
         raise AssertionError("inset larger than face must raise")
     except ValueError as exc:
         assert "边长" in str(exc)
     # 只选左侧/右侧：点必须落在选中的面上
-    specs2 = face_specs(dims, ("左侧", "右侧"), d)
+    specs2 = face_specs(dims, ("左侧", "右侧"), margin)
     fi, uv = _sample_feasible(rng, specs2, 4, d)
     P = map_points(fi, uv, specs2)
     assert np.allclose(P[:, 0], np.where(fi == 0, 0.0, 0.1))
-    assert layout_feasible(P, dims, ("左侧", "右侧"), d)
-    assert not layout_feasible(P, dims, ("顶面",), d)
+    assert layout_feasible(P, dims, ("左侧", "右侧"), margin, d)
+    assert not layout_feasible(P, dims, ("顶面",), margin, d)
 
 
 def test_bayes_optimize_sensors_objective_and_abort():
@@ -1038,6 +1041,7 @@ def test_bayes_optimize_sensors_objective_and_abort():
                                 layout_feasible)
     dims = (0.1, 0.1, 0.15)
     d = 0.008
+    margin = 1.5 * d
 
     def spread_objective(sensors):
         P = np.asarray(list(sensors.values()), dtype=float)
@@ -1045,17 +1049,26 @@ def test_bayes_optimize_sensors_objective_and_abort():
         np.fill_diagonal(D, np.inf)
         return float(np.mean(1.0 / np.maximum(D, 1e-4)))
 
-    res = bayes_optimize_sensors(dims, FACE_NAMES, 6, d, 4,
-                                 spread_objective, seed=1)
+    snaps = []
+    res = bayes_optimize_sensors(dims, FACE_NAMES, 6, 4,
+                                 spread_objective,
+                                 edge_margin=margin, min_spacing=d,
+                                 seed=1, progress=snaps.append)
     assert res["aborted"] is None
     assert res["best_sensors"] is not None
     assert res["n_evals"] == res["n_init"] + 4
     assert len(res["history"]) == res["n_evals"]
+    # 每次评价后回调一次实时快照（含当前完整历史与计划总次数）
+    assert len(snaps) == res["n_evals"]
+    assert snaps[-1]["history"] == res["history"]
+    assert snaps[-1]["total"] == res["n_init"] + 4
+    assert [s["n_attempts"] for s in snaps] == list(
+        range(1, res["n_evals"] + 1))
     vals = [h["rmse"] for h in res["history"]]
     assert res["best_value"] == min(vals)
     assert res["best_value"] <= vals[0]
     P = np.asarray(list(res["best_sensors"].values()), dtype=float)
-    assert layout_feasible(P, dims, FACE_NAMES, d)
+    assert layout_feasible(P, dims, FACE_NAMES, margin, d)
     assert [h["phase"] for h in res["history"][-4:]] == ["贝叶斯"] * 4
 
     state = {"n": 0}
@@ -1066,7 +1079,8 @@ def test_bayes_optimize_sensors_objective_and_abort():
             raise RuntimeError("没有定位结果")
         return float(state["n"])
 
-    res2 = bayes_optimize_sensors(dims, FACE_NAMES, 5, d, 10, failing,
+    res2 = bayes_optimize_sensors(dims, FACE_NAMES, 5, 10, failing,
+                                  edge_margin=margin, min_spacing=d,
                                   seed=0)
     assert res2["aborted"] == "没有定位结果"
     assert res2["n_evals"] == 2 and res2["n_attempts"] == 3
@@ -1077,7 +1091,8 @@ def test_bayes_optimize_sensors_objective_and_abort():
     def always_fail(sensors):
         raise RuntimeError("no result")
 
-    res3 = bayes_optimize_sensors(dims, FACE_NAMES, 5, d, 3, always_fail,
+    res3 = bayes_optimize_sensors(dims, FACE_NAMES, 5, 3, always_fail,
+                                  edge_margin=margin, min_spacing=d,
                                   seed=0)
     assert res3["aborted"] == "no result"
     assert res3["best_sensors"] is None and res3["best_value"] is None
@@ -1113,11 +1128,20 @@ def test_dashboard_bayes_optimization_flow():
     tlabels = [t.label for t in at.sidebar.text_input]
     assert "传感器数量" in tlabels
     assert any(x.startswith("传感器直径") for x in tlabels)
+    assert any(x.startswith("边界距离") for x in tlabels)
+    assert any(x.startswith("传感器间距") for x in tlabels)
+    assert "初始化数量" in tlabels
     assert "迭代次数" in tlabels
     next(t for t in at.sidebar.text_input
          if t.label == "传感器数量").set_value("5")
     next(t for t in at.sidebar.text_input
          if t.label.startswith("传感器直径")).set_value("10")
+    next(t for t in at.sidebar.text_input
+         if t.label.startswith("边界距离")).set_value("20")
+    next(t for t in at.sidebar.text_input
+         if t.label.startswith("传感器间距")).set_value("15")
+    next(t for t in at.sidebar.text_input
+         if t.label == "初始化数量").set_value("3")
     next(t for t in at.sidebar.text_input
          if t.label == "迭代次数").set_value("2")
     at.run()
@@ -1127,6 +1151,50 @@ def test_dashboard_bayes_optimization_flow():
     pts = parse_layout(txt.value, n_components=3, to_m=1e-3)
     assert len(pts) == 5
     P = np.asarray(list(pts.values()), dtype=float)
-    assert layout_feasible(P, (0.1, 0.1, 0.2), FACE_NAMES, 0.01)
+    assert layout_feasible(P, (0.1, 0.1, 0.2), FACE_NAMES, 0.02, 0.015)
     assert any("最优 RMSE" in c.value for c in at.sidebar.caption)
+    assert any("评价 5 次" in c.value for c in at.sidebar.caption)
     assert any(e.label == "贝叶斯优化记录" for e in at.expander)
+
+
+def test_bayes_lhs_initial_design_on_stacked_equal_faces():
+    """初始布置：所选面尺寸一致时叠成 3 维（面内 u、v + 面层）做拉丁超
+    立方采样——每个维度各分层恰有一个样本、层间均匀；布置满足棱边距与
+    中心距约束；尺寸不一致时不做叠层。"""
+    from locbench.bayes import (FACE_NAMES, _latin_hypercube,
+                                _lhs_stacked_layout, _lhs_stacked_raw,
+                                _same_face_size, bayes_optimize_sensors,
+                                face_specs, layout_feasible, map_points)
+    rng = np.random.default_rng(0)
+    lhs = _latin_hypercube(rng, 8, 3)
+    assert lhs.shape == (8, 3)
+    assert ((lhs >= 0) & (lhs < 1)).all()
+    for d in range(3):
+        bins = np.floor(lhs[:, d] * 8).astype(int)
+        assert sorted(bins) == list(range(8))          # 每层恰一个样本
+    dims = (0.1, 0.1, 0.2)
+    d_sensor = 0.01
+    side_faces = ("正面", "背面", "左侧", "右侧")
+    margin = 1.5 * d_sensor
+    specs = face_specs(dims, side_faces, margin)
+    assert _same_face_size(specs)                      # 4 侧面 70×170 mm
+    fi, uv = _lhs_stacked_raw(np.random.default_rng(1), specs, 8)
+    assert np.bincount(fi, minlength=4).tolist() == [2, 2, 2, 2]
+    for col in range(2):
+        bins = np.floor(uv[:, col] * 8).astype(int)
+        assert sorted(bins) == list(range(8))
+    fi2, uv2 = _lhs_stacked_layout(
+        np.random.default_rng(2), specs, 8, d_sensor)
+    P = map_points(fi2, uv2, specs)
+    assert layout_feasible(P, dims, side_faces, margin, d_sensor)
+    # 全部六个面中 4 个侧面与 2 个端面尺寸不同 -> 不叠层
+    all_specs = face_specs(dims, FACE_NAMES, margin)
+    assert not _same_face_size(all_specs)
+    # 优化器在可叠层面选择下仍能端到端运行
+    res = bayes_optimize_sensors(
+        dims, side_faces, 8, 1, lambda s: 1.0,
+        edge_margin=margin, min_spacing=d_sensor, seed=0, n_init=2)
+    assert res["aborted"] is None and res["n_evals"] == 3
+    assert layout_feasible(
+        np.asarray(list(res["best_sensors"].values())),
+        dims, side_faces, margin, d_sensor)

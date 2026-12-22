@@ -248,7 +248,10 @@ if __name__ == "__main__":
         bo_faces = None
         bo_n = None
         bo_diam_m = None
+        bo_edge_m = None
+        bo_space_m = None
         bo_iters = None
+        bo_n_init = None
         # 传感器布置子块容器：恒存在，内部随布置方式增删不影响下方路径
         with st.container():
             n_wanted = st.slider("传感器数", 4, 32, 8) if place_label == "随机" else 0
@@ -355,7 +358,7 @@ if __name__ == "__main__":
                 st.caption(
                     "可布置区域 = 勾选的试样外表面；正面/背面 = y=0/y=Ly，"
                     "左侧/右侧 = x=0/x=Lx，底面/顶面 = z=0/z=Lz；圆心离棱边 "
-                    "≥ 1.5×直径，传感器中心距 ≥ 直径")
+                    "≥ 边界距离，传感器中心距 ≥ 传感器间距")
                 if "bo_n_txt" not in st.session_state:
                     st.session_state["bo_n_txt"] = "8"
                 bo_n_txt = st.text_input("传感器数量", key="bo_n_txt")
@@ -363,6 +366,21 @@ if __name__ == "__main__":
                 bo_diam_txt = st.text_input(
                     f"传感器直径 ({sz_unit})", key="bo_diam_txt",
                     on_change=lambda: _unset_auto("bo_diam_txt"))
+                _auto_default("bo_edge_txt", f"{0.015 / u_sz:g}")
+                bo_edge_txt = st.text_input(
+                    f"边界距离 ({sz_unit})", key="bo_edge_txt",
+                    on_change=lambda: _unset_auto("bo_edge_txt"),
+                    help="传感器圆心离试样棱边的最小距离（默认 1.5×直径）")
+                _auto_default("bo_space_txt", f"{0.01 / u_sz:g}")
+                bo_space_txt = st.text_input(
+                    f"传感器间距 ({sz_unit})", key="bo_space_txt",
+                    on_change=lambda: _unset_auto("bo_space_txt"),
+                    help="任意两传感器中心的最小距离（默认 1×直径）")
+                if "bo_init_txt" not in st.session_state:
+                    st.session_state["bo_init_txt"] = "8"
+                bo_init_txt = st.text_input(
+                    "初始化数量", key="bo_init_txt",
+                    help="贝叶斯迭代前的初始可行布置采样次数（至少 2）")
                 if "bo_iter_txt" not in st.session_state:
                     st.session_state["bo_iter_txt"] = "10"
                 bo_iter_txt = st.text_input("迭代次数", key="bo_iter_txt")
@@ -378,29 +396,37 @@ if __name__ == "__main__":
                         st.stop()
                     return val
 
+                def _bo_float(text, label):
+                    try:
+                        val = float(str(text).strip().replace("，", ","))
+                    except ValueError:
+                        st.error(f"{label}必须为数字，当前：{text!r}")
+                        st.stop()
+                    if not np.isfinite(val) or val <= 0:
+                        st.error(f"{label}必须为正数，当前：{text!r}")
+                        st.stop()
+                    return val
+
                 bo_n = _bo_int(bo_n_txt, "传感器数量", 5 if is_rp_now else 4)
+                bo_n_init = _bo_int(bo_init_txt, "初始化数量", 2)
                 bo_iters = _bo_int(bo_iter_txt, "迭代次数", 1)
-                try:
-                    d_val = float(str(bo_diam_txt).strip().replace("，", ","))
-                except ValueError:
-                    st.error(f"传感器直径必须为数字，当前：{bo_diam_txt!r}")
-                    st.stop()
-                if not np.isfinite(d_val) or d_val <= 0:
-                    st.error(f"传感器直径必须为正数，当前：{bo_diam_txt!r}")
-                    st.stop()
-                bo_diam_m = d_val * u_sz
+                bo_diam_m = _bo_float(bo_diam_txt, "传感器直径") * u_sz
+                bo_edge_m = _bo_float(bo_edge_txt, "边界距离") * u_sz
+                bo_space_m = _bo_float(bo_space_txt, "传感器间距") * u_sz
                 if not bo_faces:
                     st.error("贝叶斯优化至少需要勾选一个可布置面")
                     st.stop()
                 try:
-                    face_specs((lx, ly, lz), bo_faces, bo_diam_m)
+                    face_specs((lx, ly, lz), bo_faces, bo_edge_m)
                 except ValueError as exc:
                     st.error(f"贝叶斯优化参数有误：{exc}")
                     st.stop()
                 # 上一次优化结果若与当前界面参数一致，直接填回最优坐标
                 bo_res_ui = st.session_state.get("bo_result")
                 bo_ui_sig = (tuple(bo_faces), int(bo_n), float(bo_diam_m),
-                             int(bo_iters), float(lx), float(ly), float(lz))
+                             float(bo_edge_m), float(bo_space_m),
+                             int(bo_n_init), int(bo_iters),
+                             float(lx), float(ly), float(lz))
                 if (bo_res_ui is not None
                         and bo_res_ui.get("ui_sig") == bo_ui_sig):
                     if bo_res_ui.get("aborted"):
@@ -691,9 +717,23 @@ if __name__ == "__main__":
         return run_trials(cls(sc.sensors, **kw), sc)
 
 
-    @st.cache_data(show_spinner="贝叶斯优化运行中…")
-    def run_bo_cached(base_scenario_key, method, params, dims, faces,
-                      n_sensors, diameter, n_iter, seed_bo):
+    def _bo_history_frame(history, unit, unit_factor):
+        h = pd.DataFrame(history)
+        if h.empty:
+            return h
+        for col in ("rmse", "best"):
+            if col in h:
+                h[col] = h[col] * unit_factor
+        return h.rename(columns={
+            "eval": "评价序号", "phase": "阶段",
+            "rmse": f"定位误差 RMSE ({unit})",
+            "best": f"当前最优 RMSE ({unit})",
+            "error": "说明"})
+
+
+    def run_bo(base_scenario_key, method, params, dims, faces,
+               n_sensors, edge_margin, min_spacing, n_iter, seed_bo,
+               progress=None, n_init=None):
         sc = make_scenario(base_scenario_key)
         kw = locator_kwargs(base_scenario_key, params,
                             refr=method.startswith("折射"))
@@ -715,8 +755,9 @@ if __name__ == "__main__":
 
         return bayes_optimize_sensors(
             dims=dims, faces=faces, n_sensors=int(n_sensors),
-            diameter=float(diameter), n_iter=int(n_iter),
-            objective=objective, seed=int(seed_bo))
+            n_iter=int(n_iter), objective=objective,
+            edge_margin=float(edge_margin), min_spacing=float(min_spacing),
+            seed=int(seed_bo), progress=progress, n_init=n_init)
 
 
     if place_label == "贝叶斯优化":
@@ -726,19 +767,45 @@ if __name__ == "__main__":
         base_key = tuple(base_key)
         params_key = tuple(sorted((k, repr(v)) for k, v in PARAMS.items()))
         bo_full_key = (base_key, method_label, params_key, tuple(bo_faces),
-                       int(bo_n), float(bo_diam_m), int(bo_iters), int(seed))
+                       int(bo_n), float(bo_diam_m), float(bo_edge_m),
+                       float(bo_space_m), int(bo_n_init), int(bo_iters),
+                       int(seed))
         if st.session_state.get("bo_full_key") != bo_full_key:
+            live_title = st.empty()
+            live_bar = st.empty()
+            live_table = st.empty()
+            planned = int(bo_n_init) + int(bo_iters)
+            live_title.markdown(
+                f"**贝叶斯优化运行中…**（0 / {planned} 次评价）")
+            live_bar.progress(0.0)
+
+            def _bo_progress(snap):
+                total = max(int(snap.get("total") or planned), 1)
+                k = int(snap["n_attempts"])
+                live_title.markdown(
+                    f"**贝叶斯优化运行中…**（第 {k} / {total} 次评价）")
+                live_bar.progress(min(k / total, 1.0))
+                live_table.dataframe(
+                    _bo_history_frame(snap["history"], disp_unit, factor))
+
             try:
-                bo_result = run_bo_cached(
+                bo_result = run_bo(
                     base_key, method_label, PARAMS,
                     (float(lx), float(ly), float(lz)), tuple(bo_faces),
-                    int(bo_n), float(bo_diam_m), int(bo_iters), int(seed))
+                    int(bo_n), float(bo_edge_m), float(bo_space_m),
+                    int(bo_iters), int(seed),
+                    progress=_bo_progress, n_init=int(bo_n_init))
             except Exception as exc:
+                live_title.empty()
+                live_bar.empty()
+                live_table.empty()
                 st.error(f"贝叶斯优化无法进行：{exc}")
                 st.stop()
             bo_result["ui_sig"] = (tuple(bo_faces), int(bo_n),
-                                   float(bo_diam_m), int(bo_iters),
-                                   float(lx), float(ly), float(lz))
+                                   float(bo_diam_m), float(bo_edge_m),
+                                   float(bo_space_m), int(bo_n_init),
+                                   int(bo_iters), float(lx), float(ly),
+                                   float(lz))
             st.session_state["bo_result"] = bo_result
             st.session_state["bo_full_key"] = bo_full_key
             st.rerun()
@@ -821,16 +888,8 @@ if __name__ == "__main__":
             bo_show = st.session_state.get("bo_result")
             if bo_show and bo_show.get("history"):
                 with st.expander("贝叶斯优化记录"):
-                    h = pd.DataFrame(bo_show["history"])
-                    for col in ("rmse", "best"):
-                        if col in h:
-                            h[col] = h[col] * factor
-                    h = h.rename(columns={
-                        "eval": "评价序号", "phase": "阶段",
-                        "rmse": f"定位误差 RMSE ({disp_unit})",
-                        "best": f"当前最优 RMSE ({disp_unit})",
-                        "error": "说明"})
-                    st.dataframe(h)
+                    st.dataframe(_bo_history_frame(
+                        bo_show["history"], disp_unit, factor))
 
     # ---------------------------------------------------------- tab 2: sweep
     with tab_sweep:
