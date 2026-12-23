@@ -46,7 +46,7 @@ if __name__ == "__main__":
     import pandas as pd
 
     from aelib import GeigerLocator, RefractionLocator
-    from locbench.bayes import FACE_NAMES, bayes_optimize_sensors, face_specs
+    from locbench.bayes import bayes_optimize_sensors
     from locbench.evaluate import Scenario, run_trials, summarize
     from locbench.plots import (DIST_ROWS, METRIC_LABELS, PARAM_LABELS,
                                 SUMMARY_LABELS, TIME_ROWS, display_table,
@@ -245,11 +245,9 @@ if __name__ == "__main__":
                                                 "自定义": "custom",
                                                 "压头": "head",
                                                 "贝叶斯优化": "bayes"}[place_label]
-        bo_faces = None
+        bo_candidates = ()
+        bo_feature_key = None
         bo_n = None
-        bo_diam_m = None
-        bo_edge_m = None
-        bo_space_m = None
         bo_iters = None
         bo_n_init = None
         # 传感器布置子块容器：恒存在，内部随布置方式增删不影响下方路径
@@ -268,6 +266,32 @@ if __name__ == "__main__":
                     lines.append(",".join(cells))
                 return "\n".join(lines)
 
+            def _feature_controls():
+                """几何特征复选框（边的等分点数 + 面心 + 顶点）；几何特征
+                布置与贝叶斯优化的候选集共用同一套控件与状态。"""
+                n_edges = 4 if is_3d else 2               # 每个边特征覆盖的边数
+                edge_names = ["横边", "纵边", "垂边"][: 3 if is_3d else 2]
+                face_names = ["侧面", "正面", "顶面"] if is_3d else []
+                ecols = st.columns(len(edge_names))          # 边一行
+                on = {f: ecols[i].checkbox(f, value=False, key=f"feat_on_{f}")
+                      for i, f in enumerate(edge_names)}
+                if face_names:
+                    fcols = st.columns(len(face_names))      # 面一行
+                    for i, f in enumerate(face_names):
+                        on[f] = fcols[i].checkbox(
+                            f, value=False, key=f"feat_on_{f}")
+                on["顶点"] = st.checkbox("顶点", value=True, key="feat_on_顶点")
+                edge_n = {}
+                for f in edge_names:
+                    if on.get(f):
+                        edge_n[f] = st.number_input(
+                            f"{f}等分点数（每条边）", 1, 32, 4,
+                            key=f"feat_n_{f}",
+                            help=f"与{f[0]}轴平行的边共 {n_edges} 条，每条边"
+                                 " n+1 等分取 n 个内部等分点（不含端点角点）")
+                faces = [f for f in face_names if on.get(f)]
+                return edge_n, faces, bool(on.get("顶点", False))
+
             if place_label == "几何特征":
                 if is_cyl:
                     # 圆柱：几何特征只有象限点一种
@@ -284,30 +308,11 @@ if __name__ == "__main__":
                                f"{int(n_layers)} 层，共 {4 * int(n_layers)} 个，"
                                f"轴线沿 z 过原点")
                 else:
-                    n_edges = 4 if is_3d else 2               # 每个边特征覆盖的边数
-                    edge_names = ["横边", "纵边", "垂边"][: 3 if is_3d else 2]
-                    face_names = ["侧面", "正面", "顶面"] if is_3d else []
-                    ecols = st.columns(len(edge_names))          # 边一行
-                    on = {f: ecols[i].checkbox(f, value=False)
-                          for i, f in enumerate(edge_names)}
-                    if face_names:
-                        fcols = st.columns(len(face_names))      # 面一行
-                        for i, f in enumerate(face_names):
-                            on[f] = fcols[i].checkbox(f, value=False)
-                    on["顶点"] = st.checkbox("顶点", value=True)
-                    edge_n = {}
-                    for f in ("横边", "纵边", "垂边"):
-                        if on.get(f):
-                            edge_n[f] = st.number_input(
-                                f"{f}等分点数（每条边）", 1, 32, 4,
-                                help=f"与{f[0]}轴平行的边共 {n_edges} 条，每条边"
-                                     " n+1 等分取 n 个内部等分点（不含端点角点）")
-                    faces = [f for f in on if on[f] and f not in edge_n
-                             and f != "顶点"]
+                    edge_n, faces, use_vertices = _feature_controls()
                     st.session_state["layout_text"] = _fmt_layout(
                         feature_layout((lx, ly, lz) if is_3d else (lx, ly),
                                        edges=edge_n, faces=faces,
-                                       vertices=on.get("顶点", False)).values())
+                                       vertices=use_vertices).values())
                     st.caption(f"横边/纵边/垂边 = 与 x/y/z 平行的全部"
                                f"{'4' if is_3d else '2'}条边；侧面/正面/顶面 = "
                                f"以 x/y/z 为法向的两个面（各取面心）；顶点 = "
@@ -351,36 +356,27 @@ if __name__ == "__main__":
                            f"传感器，共 {6 * int(n_per_face)} 个，全部在试样盒外"
                            f"（{off_note}）")
             elif place_label == "贝叶斯优化":
-                fcols = st.columns(3)
-                bo_faces = [name for i, name in enumerate(FACE_NAMES)
-                            if fcols[i % 3].checkbox(
-                                name, value=True, key=f"bo_face_{i}")]
+                edge_n, faces, use_vertices = _feature_controls()
+                bo_cand_dict = feature_layout(
+                    (lx, ly, lz) if is_3d else (lx, ly),
+                    edges=edge_n, faces=faces, vertices=use_vertices)
+                bo_candidates = tuple(
+                    tuple(float(v) for v in p) for p in bo_cand_dict.values())
+                bo_feature_key = (
+                    tuple(sorted((k, int(v)) for k, v in edge_n.items())),
+                    tuple(faces), bool(use_vertices))
                 st.caption(
-                    "可布置区域 = 勾选的试样外表面；正面/背面 = y=0/y=Ly，"
-                    "左侧/右侧 = x=0/x=Lx，底面/顶面 = z=0/z=Lz；圆心离棱边 "
-                    "≥ 边界距离，传感器中心距 ≥ 传感器间距")
+                    f"候选集 = 勾选的几何特征生成的 {len(bo_candidates)} 个"
+                    "坐标点；贝叶斯优化为每个传感器从中选择一个不同坐标"
+                    "（不再施加边界距离/间距约束）")
                 if "bo_n_txt" not in st.session_state:
                     st.session_state["bo_n_txt"] = "8"
                 bo_n_txt = st.text_input("传感器数量", key="bo_n_txt")
-                _auto_default("bo_diam_txt", f"{0.01 / u_sz:g}")
-                bo_diam_txt = st.text_input(
-                    f"传感器直径 ({sz_unit})", key="bo_diam_txt",
-                    on_change=lambda: _unset_auto("bo_diam_txt"))
-                _auto_default("bo_edge_txt", f"{0.015 / u_sz:g}")
-                bo_edge_txt = st.text_input(
-                    f"边界距离 ({sz_unit})", key="bo_edge_txt",
-                    on_change=lambda: _unset_auto("bo_edge_txt"),
-                    help="传感器圆心离试样棱边的最小距离（默认 1.5×直径）")
-                _auto_default("bo_space_txt", f"{0.01 / u_sz:g}")
-                bo_space_txt = st.text_input(
-                    f"传感器间距 ({sz_unit})", key="bo_space_txt",
-                    on_change=lambda: _unset_auto("bo_space_txt"),
-                    help="任意两传感器中心的最小距离（默认 1×直径）")
                 if "bo_init_txt" not in st.session_state:
                     st.session_state["bo_init_txt"] = "8"
                 bo_init_txt = st.text_input(
                     "初始化数量", key="bo_init_txt",
-                    help="贝叶斯迭代前的初始可行布置采样次数（至少 2）")
+                    help="贝叶斯迭代前的初始布置采样次数（至少 2）")
                 if "bo_iter_txt" not in st.session_state:
                     st.session_state["bo_iter_txt"] = "10"
                 bo_iter_txt = st.text_input("迭代次数", key="bo_iter_txt")
@@ -396,37 +392,22 @@ if __name__ == "__main__":
                         st.stop()
                     return val
 
-                def _bo_float(text, label):
-                    try:
-                        val = float(str(text).strip().replace("，", ","))
-                    except ValueError:
-                        st.error(f"{label}必须为数字，当前：{text!r}")
-                        st.stop()
-                    if not np.isfinite(val) or val <= 0:
-                        st.error(f"{label}必须为正数，当前：{text!r}")
-                        st.stop()
-                    return val
-
                 bo_n = _bo_int(bo_n_txt, "传感器数量", 5 if is_rp_now else 4)
                 bo_n_init = _bo_int(bo_init_txt, "初始化数量", 2)
                 bo_iters = _bo_int(bo_iter_txt, "迭代次数", 1)
-                bo_diam_m = _bo_float(bo_diam_txt, "传感器直径") * u_sz
-                bo_edge_m = _bo_float(bo_edge_txt, "边界距离") * u_sz
-                bo_space_m = _bo_float(bo_space_txt, "传感器间距") * u_sz
-                if not bo_faces:
-                    st.error("贝叶斯优化至少需要勾选一个可布置面")
+                if not bo_candidates:
+                    st.error("贝叶斯优化至少需要勾选一个几何特征")
                     st.stop()
-                try:
-                    face_specs((lx, ly, lz), bo_faces, bo_edge_m)
-                except ValueError as exc:
-                    st.error(f"贝叶斯优化参数有误：{exc}")
+                if len(bo_candidates) < bo_n:
+                    st.error(
+                        f"候选点数量不足：当前几何特征共 {len(bo_candidates)} "
+                        f"个候选点，少于传感器数量 {bo_n}；请勾选更多几何特征"
+                        "或增加等分点数")
                     st.stop()
                 # 上一次优化结果若与当前界面参数一致，直接填回最优坐标
                 bo_res_ui = st.session_state.get("bo_result")
-                bo_ui_sig = (tuple(bo_faces), int(bo_n), float(bo_diam_m),
-                             float(bo_edge_m), float(bo_space_m),
-                             int(bo_n_init), int(bo_iters),
-                             float(lx), float(ly), float(lz))
+                bo_ui_sig = (bo_feature_key, int(bo_n), int(bo_n_init),
+                             int(bo_iters), float(lx), float(ly), float(lz))
                 if (bo_res_ui is not None
                         and bo_res_ui.get("ui_sig") == bo_ui_sig):
                     if bo_res_ui.get("aborted"):
@@ -731,9 +712,8 @@ if __name__ == "__main__":
             "error": "说明"})
 
 
-    def run_bo(base_scenario_key, method, params, dims, faces,
-               n_sensors, edge_margin, min_spacing, n_iter, seed_bo,
-               progress=None, n_init=None):
+    def run_bo(base_scenario_key, method, params, candidates, n_sensors,
+               n_iter, seed_bo, progress=None, n_init=None):
         sc = make_scenario(base_scenario_key)
         kw = locator_kwargs(base_scenario_key, params,
                             refr=method.startswith("折射"))
@@ -754,9 +734,8 @@ if __name__ == "__main__":
             return float(np.sqrt(np.mean(df["err"].to_numpy() ** 2)))
 
         return bayes_optimize_sensors(
-            dims=dims, faces=faces, n_sensors=int(n_sensors),
+            candidates=candidates, n_sensors=int(n_sensors),
             n_iter=int(n_iter), objective=objective,
-            edge_margin=float(edge_margin), min_spacing=float(min_spacing),
             seed=int(seed_bo), progress=progress, n_init=n_init)
 
 
@@ -766,10 +745,8 @@ if __name__ == "__main__":
         base_key[6] = ()           # sensor coordinates placeholder
         base_key = tuple(base_key)
         params_key = tuple(sorted((k, repr(v)) for k, v in PARAMS.items()))
-        bo_full_key = (base_key, method_label, params_key, tuple(bo_faces),
-                       int(bo_n), float(bo_diam_m), float(bo_edge_m),
-                       float(bo_space_m), int(bo_n_init), int(bo_iters),
-                       int(seed))
+        bo_full_key = (base_key, method_label, params_key, bo_feature_key,
+                       int(bo_n), int(bo_n_init), int(bo_iters), int(seed))
         if st.session_state.get("bo_full_key") != bo_full_key:
             live_title = st.empty()
             live_bar = st.empty()
@@ -790,10 +767,8 @@ if __name__ == "__main__":
 
             try:
                 bo_result = run_bo(
-                    base_key, method_label, PARAMS,
-                    (float(lx), float(ly), float(lz)), tuple(bo_faces),
-                    int(bo_n), float(bo_edge_m), float(bo_space_m),
-                    int(bo_iters), int(seed),
+                    base_key, method_label, PARAMS, bo_candidates,
+                    int(bo_n), int(bo_iters), int(seed),
                     progress=_bo_progress, n_init=int(bo_n_init))
             except Exception as exc:
                 live_title.empty()
@@ -801,11 +776,9 @@ if __name__ == "__main__":
                 live_table.empty()
                 st.error(f"贝叶斯优化无法进行：{exc}")
                 st.stop()
-            bo_result["ui_sig"] = (tuple(bo_faces), int(bo_n),
-                                   float(bo_diam_m), float(bo_edge_m),
-                                   float(bo_space_m), int(bo_n_init),
-                                   int(bo_iters), float(lx), float(ly),
-                                   float(lz))
+            bo_result["ui_sig"] = (bo_feature_key, int(bo_n),
+                                   int(bo_n_init), int(bo_iters),
+                                   float(lx), float(ly), float(lz))
             st.session_state["bo_result"] = bo_result
             st.session_state["bo_full_key"] = bo_full_key
             st.rerun()
